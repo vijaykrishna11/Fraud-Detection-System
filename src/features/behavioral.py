@@ -33,6 +33,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+# A prior-amount std below this fraction of the prior mean is treated as zero.
+# Shared by the batch, Spark and online paths so all three agree.
+ZSCORE_REL_TOL = 1e-6
+
 # Windows used for velocity features, as pandas offset strings.
 VELOCITY_WINDOWS = {"1h": "1h", "24h": "24h", "7d": "7D"}
 
@@ -139,6 +143,15 @@ def _expanding_card_stats(df: pd.DataFrame) -> pd.DataFrame:
         np.nan,
     )
     std_prior = np.sqrt(np.clip(var_prior, 0, None))
+    # The running-sums variance suffers catastrophic cancellation when a
+    # card's prior amounts are all identical: the true std is 0, but float
+    # error leaves a residue of ~1e-7 that a fixed 1e-9 cut-off lets through,
+    # turning one ordinary amount into a z-score in the tens of millions.
+    # Treat any std below a relative tolerance of the mean as zero.
+    std_prior = np.where(
+        std_prior > ZSCORE_REL_TOL * np.maximum(np.abs(np.nan_to_num(mean_prior)), 1.0),
+        std_prior, 0.0,
+    )
 
     # A card with no history gets 0, not a silently-imputed population value:
     # "unknown" and "typical" are different states and the model should be
@@ -221,7 +234,12 @@ def _novelty_and_distinct(df: pd.DataFrame) -> pd.DataFrame:
 
         new_merchant[i] = 0 if merch[i] in sm else 1
         new_category[i] = 0 if cat[i] in sc else 1
-        new_device[i] = 0 if (dev[i] is None or dev[i] in sd) else 1
+        # A transaction with no device (a card-present swipe, an ATM) is not
+        # a "new device". The ledger stores a missing device as NaN, not None,
+        # so test with pd.isna -- an `is None` check lets NaN through and
+        # flags the first device-less transaction on every card as new.
+        has_device = not pd.isna(dev[i])
+        new_device[i] = 1 if (has_device and dev[i] not in sd) else 0
         new_country[i] = 0 if ctry[i] in sy else 1
 
         if c in last_country:
@@ -241,7 +259,7 @@ def _novelty_and_distinct(df: pd.DataFrame) -> pd.DataFrame:
 
         # --- update state only after emitting ---
         sm.add(merch[i]); sc.add(cat[i]); sy.add(ctry[i])
-        if dev[i] is not None:
+        if has_device:
             sd.add(dev[i])
         last_txn[c] = t
         last_country[c] = ctry[i]

@@ -29,12 +29,24 @@ Ties: two transactions with identical timestamps are ordered arbitrarily
 within a partition. With ``-1`` as the frame end, neither sees the other,
 which is the conservative behaviour and matches ``closed='left'``.
 
+Time zone: ``hour`` and ``day_of_week`` are read in the Spark session time
+zone, and the pandas path treats timestamps as UTC. Set
+``spark.sql.session.timeZone`` to ``UTC`` or the temporal features shift by
+the cluster's offset.
+
+Day of week: Spark's ``dayofweek`` counts Sunday as 1, pandas counts Monday as
+0. Subtracting 1 is not enough -- it makes Sunday 0, so ``is_weekend``
+(``day_of_week >= 5``) fires on Friday and Saturday instead of Saturday and
+Sunday. The parity test caught exactly that; the fix is ``(dayofweek + 5) % 7``.
+
 This module is not exercised by the default pipeline, which runs in pandas.
-Run ``tests/test_spark_parity.py`` to check the two paths agree, with
-PySpark installed.
+``tests/test_spark_parity.py`` builds the same ledger both ways and asserts
+every feature column agrees; it is skipped when PySpark or Java is missing.
 """
 
 from __future__ import annotations
+
+from .behavioral import ZSCORE_REL_TOL
 
 
 def build_spark_features(df, spark=None):
@@ -86,7 +98,7 @@ def build_spark_features(df, spark=None):
     )
     out = out.withColumn(
         "amount_zscore_card",
-        F.when(F.col("_std_prior") > 1e-9,
+        F.when(F.col("_std_prior") > ZSCORE_REL_TOL * F.greatest(F.abs(F.col("_mean_prior")), F.lit(1.0)),
                (F.col("amount") - F.col("_mean_prior")) / F.col("_std_prior")).otherwise(F.lit(0.0)),
     ).withColumn(
         "amount_ratio_card_median",
@@ -112,7 +124,14 @@ def build_spark_features(df, spark=None):
         w = Window.partitionBy("card_id", col).orderBy("ts").rowsBetween(
             Window.unboundedPreceding, -1
         )
-        out = out.withColumn(flag, F.when(F.count(col).over(w) > 0, F.lit(0)).otherwise(F.lit(1)))
+        # A missing value (no device on a card-present swipe) is never "new",
+        # matching the pandas and online paths.
+        out = out.withColumn(
+            flag,
+            F.when(F.col(col).isNull(), F.lit(0))
+            .when(F.count(col).over(w) > 0, F.lit(0))
+            .otherwise(F.lit(1)),
+        )
 
     # Geography change.
     out = (
@@ -166,7 +185,8 @@ def build_spark_features(df, spark=None):
     out = (
         out.withColumn("amount_log", F.log1p("amount"))
         .withColumn("hour", F.hour("timestamp"))
-        .withColumn("day_of_week", F.dayofweek("timestamp") - F.lit(1))
+        # Spark: Sunday=1..Saturday=7. pandas: Monday=0..Sunday=6.
+        .withColumn("day_of_week", (F.dayofweek("timestamp") + F.lit(5)) % F.lit(7))
         .withColumn("is_night", ((F.col("hour") < 6) | (F.col("hour") >= 23)).cast("int"))
         .withColumn("is_weekend", (F.col("day_of_week") >= 5).cast("int"))
         .withColumn("is_online", (F.col("channel") == "online").cast("int"))

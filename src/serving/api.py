@@ -30,6 +30,8 @@ Run with:
 
 from __future__ import annotations
 
+import os
+import pickle
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -38,7 +40,7 @@ from typing import Any
 
 import numpy as np
 
-from ..features.behavioral import FEATURE_COLUMNS
+from ..features.behavioral import FEATURE_COLUMNS, ZSCORE_REL_TOL
 
 
 # ----------------------------------------------------------------------
@@ -74,11 +76,20 @@ class FeatureState:
     2. Out-of-order arrivals are appended, not inserted. The batch path sorts.
        A late authorisation therefore produces a slightly different window
        here. Reconciling this needs event-time processing, not wall-clock.
+
+    Merchant lifetime count and mean are kept as running totals rather than
+    read off the bounded event deque. An earlier version derived them from a
+    4,096-event deque, which would silently cap ``merchant_txn_count_prior``
+    for busy merchants. ``tests/test_serving.py`` replays a ledger through
+    this class and asserts it reproduces the batch features exactly.
+    Naive timestamps are read as UTC, matching the batch path.
     """
 
     def __init__(self):
         self.cards: dict[str, CardState] = defaultdict(CardState)
         self.merchant_events: dict[str, deque] = defaultdict(lambda: deque(maxlen=4096))
+        self.merchant_count: dict[str, int] = defaultdict(int)
+        self.merchant_amount_sum: dict[str, float] = defaultdict(float)
 
     def build(self, txn: dict[str, Any]) -> np.ndarray:
         """Build the feature vector for an incoming transaction.
@@ -86,8 +97,11 @@ class FeatureState:
         Reads state before updating it, matching the batch path's rule that a
         transaction never contributes to its own features.
         """
-        ts = txn["timestamp"].timestamp() if isinstance(txn["timestamp"], datetime) \
-            else float(txn["timestamp"])
+        when = txn["timestamp"]
+        if isinstance(when, datetime) and when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+            txn = {**txn, "timestamp": when}
+        ts = when.timestamp() if isinstance(when, datetime) else float(when)
         card = self.cards[txn["card_id"]]
         amount = float(txn["amount"])
 
@@ -111,12 +125,15 @@ class FeatureState:
             std_prior = float(np.sqrt(max(var, 0.0)))
         else:
             std_prior = 0.0
-        z = (amount - mean_prior) / std_prior if std_prior > 1e-9 else 0.0
+        tol = ZSCORE_REL_TOL * max(abs(mean_prior) if card.count else 0.0, 1.0)
+        z = (amount - mean_prior) / std_prior if std_prior > tol else 0.0
 
         cut24 = ts - 86_400
         recent = [e for e in card.events if e[0] >= cut24]
         m_events = self.merchant_events[txn["merchant_id"]]
         m_recent = [e for e in m_events if e[0] >= cut24]
+        m_count = self.merchant_count[txn["merchant_id"]]
+        m_mean = self.merchant_amount_sum[txn["merchant_id"]] / m_count if m_count else 0.0
 
         values = {
             "amount": amount,
@@ -126,7 +143,7 @@ class FeatureState:
                 amount / mean_prior if mean_prior and mean_prior > 1e-9 else 1.0
             ),
             "amount_ratio_merchant_median": float(
-                amount / (np.mean([e[1] for e in m_events]) if m_events else amount)
+                amount / m_mean if m_mean > 1e-9 else 1.0
             ),
             "card_txn_count_1h": c1h,
             "card_txn_count_24h": c24h,
@@ -154,7 +171,7 @@ class FeatureState:
             "distinct_categories_card_24h": len({e[3] for e in recent}),
             "merchant_txn_count_24h": len(m_recent),
             "merchant_distinct_cards_24h": len({e[2] for e in m_recent}),
-            "merchant_txn_count_prior": len(m_events),
+            "merchant_txn_count_prior": m_count,
             "hour": txn["timestamp"].hour if isinstance(txn["timestamp"], datetime) else 12,
             "is_night": 0,
             "day_of_week": txn["timestamp"].weekday() if isinstance(txn["timestamp"], datetime) else 0,
@@ -186,21 +203,21 @@ class FeatureState:
         card.amount_sumsq += amount * amount
         card.count += 1
         self.merchant_events[txn["merchant_id"]].append((ts, amount, txn["card_id"]))
+        self.merchant_count[txn["merchant_id"]] += 1
+        self.merchant_amount_sum[txn["merchant_id"]] += amount
 
 
 # ----------------------------------------------------------------------
 # HTTP layer
 # ----------------------------------------------------------------------
-def create_app(model=None, calibrator=None, threshold: float = 0.5):
-    """Build the FastAPI app. Imported lazily so the package works without it."""
-    try:
-        from fastapi import FastAPI, HTTPException
-        from pydantic import BaseModel, Field
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError(
-            "FastAPI and pydantic are required for the serving layer: "
-            "pip install fastapi uvicorn pydantic"
-        ) from exc
+# Request and response schemas live at module level. With
+# ``from __future__ import annotations`` every annotation is a string, and
+# FastAPI resolves an endpoint's parameter types against the *module*
+# namespace -- so classes defined inside ``create_app`` cannot be found, the
+# request body is read as a query parameter, and every valid POST is rejected
+# with 422. The test suite's /score tests are what caught it.
+try:
+    from pydantic import BaseModel, Field
 
     class Transaction(BaseModel):
         transaction_id: str
@@ -224,6 +241,19 @@ def create_app(model=None, calibrator=None, threshold: float = 0.5):
         reason_codes: list[str]
         latency_ms: float
         model_backend: str | None
+except ImportError:  # pragma: no cover - serving layer is optional
+    Transaction = Decision = None
+
+
+def create_app(model=None, calibrator=None, threshold: float = 0.5):
+    """Build the FastAPI app. Imported lazily so the package works without it."""
+    try:
+        from fastapi import FastAPI, HTTPException
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError(
+            "FastAPI and pydantic are required for the serving layer: "
+            "pip install fastapi uvicorn pydantic"
+        ) from exc
 
     app = FastAPI(title="Fraud Decision Service", version="1.0.0")
     state = FeatureState()
@@ -287,4 +317,32 @@ def create_app(model=None, calibrator=None, threshold: float = 0.5):
     return app
 
 
-app = create_app()
+def load_artifact(path: str | os.PathLike | None = None) -> dict | None:
+    """Load the model bundle written by ``pipelines/run_training.py``.
+
+    Returns ``None`` when no bundle exists, so the service still starts (and
+    reports ``model_loaded: false`` on ``/health``) before a model is trained.
+    Only load a bundle you produced yourself: pickle executes code on load.
+    """
+    path = path or os.environ.get(
+        "FRAUD_MODEL_PATH",
+        os.path.join(os.path.dirname(__file__), "..", "..", "artifacts", "model.pkl"),
+    )
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as fh:
+        return pickle.load(fh)
+
+
+def _app_from_artifact():
+    bundle = load_artifact()
+    if bundle is None:
+        return create_app()
+    return create_app(
+        model=bundle["model"],
+        calibrator=bundle.get("calibrator"),
+        threshold=float(bundle.get("threshold", 0.5)),
+    )
+
+
+app = _app_from_artifact()

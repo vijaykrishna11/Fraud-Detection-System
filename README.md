@@ -18,14 +18,15 @@ here is reproducible with the command below and is written to `reports/metrics.j
 
 | | |
 |---|---|
-| Transactions | 1,211,061 over 90 days, 8,000 cards, 1,500 merchants |
+| Transactions | 1,216,948 over 90 days, 8,000 cards, 1,500 merchants |
 | Fraud rate | 1.71% (20,862 cases) |
 | Features | 32, all causal |
-| **Test PR-AUC** | **0.754** (95% CI 0.742–0.767) |
+| Model | XGBoost, 32 features |
+| **Test PR-AUC** | **0.758** (95% CI 0.746–0.770) |
 | Test ROC-AUC | 0.905 |
 | Lift, top decile | 8.3× base rate |
-| Train → test PR-AUC gap | 0.028 |
-| Pipeline runtime | 75s on 2 CPU cores |
+| Train → test PR-AUC gap | 0.050 |
+| Pipeline runtime | ~60s on 4 CPU cores |
 
 At a **1% review rate** — one analyst queue of ~130 alerts/day:
 
@@ -33,10 +34,10 @@ At a **1% review rate** — one analyst queue of ~130 alerts/day:
 |---|---|---|---|
 | 0.5% | 1.000 | 0.297 | 1.00 |
 | **1.0%** | **0.980** | **0.582** | **1.02** |
-| 2.0% | 0.612 | 0.726 | 1.64 |
-| 5.0% | 0.276 | 0.819 | 3.62 |
+| 2.0% | 0.618 | 0.733 | 1.62 |
+| 5.0% | 0.275 | 0.817 | 3.63 |
 
-Value-weighted recall at 1% is **0.604** against a count recall of 0.582 — the model skews
+Value-weighted recall at 1% is **0.603** against a count recall of 0.582 — the model skews
 slightly toward catching larger fraud, which is what a loss report cares about.
 
 ### Honest caveats, stated up front
@@ -45,15 +46,17 @@ slightly toward catching larger fraud, which is what a loss report cares about.
   deliberate noise floor. The same pipeline on IEEE-CIS would score materially lower, because
   real fraud is messier than any generator. Swap the dataset with `--source ieee`; the
   pipeline is dataset-agnostic by design.
-- **One feature does a lot of the work.** Permutation importance puts
-  `is_new_device_for_card` at a 0.59 PR-AUC drop, far ahead of everything else. That is a
+- **One feature does a lot of the work.** SHAP puts `is_new_device_for_card` at a mean
+  |SHAP| of 1.21, more than five times the next feature (0.23).
+  (The scikit-learn backend, which falls back to permutation importance, agrees: a 0.59
+  PR-AUC drop, far ahead of everything else.) That is a
   concentration risk: in production, an attacker who reuses a known device degrades this
   model sharply. It is a property of the generator, and the kind of dependency worth finding
   before deployment rather than after.
-- **The reported backend is scikit-learn's histogram GBDT**, not XGBoost. Both XGBoost and
-  LightGBM are in `requirements.txt` and the code selects them when installed; the reference
-  run was produced in an environment without them, and `reports/metrics.json` records which
-  backend generated every number.
+- **The train → test gap is real.** XGBoost reaches 0.808 PR-AUC on the training fold and
+  0.758 on test. scikit-learn's histogram GBDT (`--backend sklearn`) has a smaller gap
+  (0.036) at almost the same test score (0.755). `reports/metrics.json` records which backend
+  produced every number.
 
 ---
 
@@ -65,6 +68,19 @@ python pipelines/run_training.py            # full run, writes reports/metrics.j
 pytest tests/ -v                            # leakage and correctness tests
 uvicorn src.serving.api:app --reload        # real-time scoring service
 ```
+
+The training run writes `artifacts/model.pkl` (model, calibrator and the chosen threshold),
+and the API loads it at startup, so `/score` makes the same decision the report describes.
+Point `FRAUD_MODEL_PATH` at another bundle to serve a different model.
+
+```bash
+curl -s localhost:8000/score -H 'content-type: application/json' -d '{
+  "transaction_id": "t1", "card_id": "C1", "merchant_id": "M1",
+  "merchant_category": "travel", "amount": 950, "country": "MX",
+  "channel": "online", "device_id": "D-new", "timestamp": "2025-03-20T03:10:00Z"}'
+```
+
+The Spark parity tests need Java and PySpark; they are skipped when either is missing.
 
 ```bash
 # Smaller/faster run, or a real dataset
@@ -101,6 +117,9 @@ def test_features_are_truncation_invariant(ledger):
 If any feature depends on data after row *i*, truncating the ledger at *i* changes its value
 and the test fails, naming the column and row. Eight more tests cover window arithmetic
 against a brute-force recount, novelty flags firing exactly once, and split disjointness.
+Beyond leakage, 33 parity tests check the Spark path against pandas column by column, and 8
+serving tests replay a ledger through the online feature state and exercise the HTTP API
+(50 tests in total).
 
 **Two real bugs this process caught**, both of which would have produced impressive and
 worthless numbers:
@@ -114,6 +133,33 @@ worthless numbers:
    `is_new_device_for_card` almost a label — real cardholders replace phones, clear cookies
    and borrow laptops. Adding 9% device churn dropped test PR-AUC from 0.88 to 0.72 on the
    small configuration. The second number is the honest one.
+
+**Five more found by running every path, not just the default one.** The reference run had
+been produced without XGBoost, SHAP, PySpark or FastAPI installed, so the Spark features and
+the API had never executed. Installing them and writing parity tests turned up:
+
+3. **The API rejected every request.** The request schema was defined inside `create_app`
+   under `from __future__ import annotations`, so FastAPI could not resolve it and read the
+   JSON body as a query parameter: every valid `POST /score` returned 422. The service had
+   no model loader either, so it could only ever answer 503. Fixed both; the pipeline now
+   writes a model bundle the service loads.
+4. **Spark's weekday was off by one.** Spark's `dayofweek` counts Sunday as 1; pandas counts
+   Monday as 0. The Spark path subtracted 1, so `is_weekend` fired on Friday and Saturday.
+   The Spark/pandas parity test caught it on every row.
+5. **Training/serving skew on the top feature.** The ledger stores a missing device as NaN,
+   and the batch path checked `is None`, so the first device-less transaction (an ATM or
+   card-present swipe) on every card counted as a "new device". The online path did not do
+   this. Replaying a ledger through the online feature state showed the mismatch.
+6. **A z-score of −56 million.** Per-card standard deviation was computed from running sums.
+   When every prior amount on a card is identical, float cancellation leaves a residue of
+   about 1e-7 instead of zero, which slipped past a fixed 1e-9 cut-off. All three paths now
+   use the same relative tolerance.
+7. **The online merchant history was capped.** `merchant_txn_count_prior` was read off a
+   4,096-event deque, so busy merchants would have had their lifetime count truncated online
+   but not in batch. Found in review; the count is now a running total.
+
+None of these moved the headline much (test PR-AUC changed by under 0.001). They are the
+kind of bug that does not show up in offline metrics and does show up in production.
 
 ---
 
@@ -153,9 +199,9 @@ An overall recall of 0.58 is four very different stories:
 
 | Pattern | Test cases | Recall @1% | Verdict |
 |---|---|---|---|
-| Card testing | 749 | 0.920 | Working — velocity features express it well |
-| Account takeover | 887 | 0.728 | Partial |
-| Merchant compromise | 893 | 0.526 | Partial — needs merchant-side signal |
+| Card testing | 749 | 0.923 | Working — velocity features express it well |
+| Account takeover | 887 | 0.717 | Partial |
+| Merchant compromise | 893 | 0.534 | Partial — needs merchant-side signal |
 | Unpatterned | 572 | 0.000 | **Irreducible** |
 
 The last row is the useful one. That fraud is injected with no learnable signature — a
@@ -206,12 +252,12 @@ wide error bars:
 
 | False-decline cost | Alert rate | Precision | Recall |
 |---|---|---|---|
-| $11 (0.5×) | 1.61% | 0.744 | 0.689 |
-| $22 (1×) | 1.49% | 0.786 | 0.676 |
-| $44 (2×) | 1.22% | 0.898 | 0.632 |
-| $88 (4×) | 1.18% | 0.913 | 0.622 |
+| $11 (0.5×) | 1.79% | 0.691 | 0.714 |
+| $22 (1×) | 1.33% | 0.860 | 0.658 |
+| $44 (2×) | 1.27% | 0.884 | 0.647 |
+| $88 (4×) | 1.18% | 0.922 | 0.625 |
 
-An 8× swing in the assumption moves the alert rate by a third and recall by 7 points. Stable
+An 8× swing in the assumption moves the alert rate by about a third and recall by 9 points. Stable
 enough that the choice is defensible; not so stable that the number can be ignored.
 
 ### 4. Interpretable flags, including one that does not work
@@ -242,9 +288,14 @@ booked. The monitoring is ordered by how early it fires: score-distribution drif
 needed) → feature drift, to localise the cause → performance decay, which is what you care
 about and see last.
 
-Train → test score drift on this run: PSI 0.038 ("stable"), but the KS test returns
-p ≈ 0. That disagreement is the point — at 180k rows KS detects commercially irrelevant
-shifts, so a feature is only flagged when **both** PSI ≥ 0.10 and KS p < 0.01.
+A feature is only flagged when **both** PSI ≥ 0.10 and KS p < 0.01: at 180k rows KS alone
+detects commercially irrelevant shifts.
+
+Train → test score drift on this run is PSI 0.121 ("moderate") with KS p ≈ 0, up from
+PSI 0.038 with scikit-learn's GBDT. Most of that is not drift: XGBoost is more confident on
+the rows it was trained on (mean score 0.157 on train against 0.134 on test), so scores on
+the training fold make a biased reference. In production the reference distribution should
+be scores on a held-out window, which is what the validation fold is for here.
 
 ---
 
@@ -271,8 +322,8 @@ the module docstring rather than left implicit.
 ## Known limitations
 
 - **Synthetic data inflates the metrics.** Stated above and worth repeating.
-- **Anomaly detection underperforms badly here** — Isolation Forest reaches PR-AUC 0.189
-  against the classifier's 0.754. That is expected and not a defect: it is label-free, so its
+- **Anomaly detection underperforms badly here** — Isolation Forest reaches PR-AUC 0.190
+  against the classifier's 0.758. That is expected and not a defect: it is label-free, so its
   value is covering attacks absent from the training labels, which a dataset whose patterns
   are all represented in training cannot demonstrate. Showing it as a win would require a
   held-out novel attack type.
@@ -282,11 +333,14 @@ the module docstring rather than left implicit.
 - **The online feature store is in-process.** `FeatureState` in `serving/api.py` is a
   stand-in for Redis or a real feature store, and documents its two known divergences from
   the batch path (a 512-event cap per card, and append-not-insert on out-of-order arrivals)
-  rather than hiding them. Training/serving skew is the main production risk in a system like
-  this and the right fix is one shared feature library called by both paths.
-- **The Spark path is not run by default.** `spark_features.py` expresses the same
-  definitions as window functions, with the `rangeBetween(-86400, -1)` boundary that
-  corresponds to `closed='left'`. Verifying parity needs PySpark installed.
+  rather than hiding them. `tests/test_serving.py` replays a ledger through it and asserts it
+  reproduces the batch features exactly; the right long-term fix is one shared feature
+  library called by both paths.
+- **The Spark path is tested, not run by the pipeline.** `spark_features.py` expresses the
+  same definitions as window functions, with the `rangeBetween(-86400, -1)` boundary that
+  corresponds to `closed='left'`. The pipeline trains on the pandas features;
+  `tests/test_spark_parity.py` proves the Spark output matches them column by column on a
+  sample ledger, in local mode rather than on a cluster.
 - **No hyperparameter search.** Defaults are sensible starting points, not tuned values. The
   decision threshold is what was optimised, because it moves the business outcome far more
   than tree depth does.

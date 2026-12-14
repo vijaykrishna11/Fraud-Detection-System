@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import pickle
 import platform
 import sys
 import time
@@ -84,6 +85,8 @@ def main() -> dict:
     ap.add_argument("--review-capacity-pct", type=float, default=1.0,
                     help="daily analyst review capacity, as %% of traffic")
     ap.add_argument("--out", default=str(ROOT / "reports"))
+    ap.add_argument("--artifact-dir", default=str(ROOT / "artifacts"),
+                    help="where the model bundle for the real-time service is written")
     args = ap.parse_args()
 
     out_dir = Path(args.out)
@@ -326,12 +329,29 @@ def main() -> dict:
     report["operations"]["review_queue"] = queue_summary(queue, scored)
     queue.head(500).to_csv(out_dir / "review_queue_sample.csv", index=False)
 
+    # -- model artefact for the real-time service ------------------------------------
+    # The bundle the API loads: model, calibrator and the validation-chosen
+    # threshold, so /score makes the same decision the report describes.
+    artifact_dir = Path(args.artifact_dir)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    with open(artifact_dir / "model.pkl", "wb") as fh:
+        pickle.dump(
+            {"model": clf, "calibrator": calibrator, "threshold": float(threshold),
+             "features": list(FEATURE_COLUMNS), "backend": clf.backend},
+            fh,
+        )
+    logger.info("wrote model artefact to %s", artifact_dir / "model.pkl")
+
     # -- run metadata --------------------------------------------------------------
     report["run"] = {
         "completed_at": pd.Timestamp.now("UTC").isoformat(),
         "total_seconds": round(time.time() - t_start, 1),
         "python": platform.python_version(),
-        "argv": vars(args),
+        # Paths relative to the repo, so the report does not record a machine's layout.
+        "argv": {
+            k: (_relative(v) if k in ("data_dir", "out", "artifact_dir") else v)
+            for k, v in vars(args).items()
+        },
         "packages": _package_versions(),
     }
 
@@ -339,6 +359,13 @@ def main() -> dict:
     path.write_text(json.dumps(report, indent=2, default=_json_safe))
     logger.info("wrote %s (%.1fs total)", path, report["run"]["total_seconds"])
     return report
+
+
+def _relative(path: str) -> str:
+    try:
+        return str(Path(path).resolve().relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def _package_versions() -> dict:

@@ -14,3 +14,6 @@ data/*
 reports/*
 !reports/.gitkeep
 !reports/metrics.json
+
+# Trained model bundle, written by the pipeline and loaded by the API.
+artifacts/
