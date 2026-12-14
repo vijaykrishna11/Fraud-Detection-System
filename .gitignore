@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+venv/
+.venv/
+.DS_Store
+
+# Datasets are downloaded, not committed.
+data/*
+!data/.gitkeep
+
+# Generated run outputs. metrics.json is committed as the reference run.
+reports/*
+!reports/.gitkeep
+!reports/metrics.json

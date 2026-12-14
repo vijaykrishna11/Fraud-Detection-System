@@ -1,0 +1,300 @@
+# Real-Time Fraud Detection and Anomaly Detection System
+
+End-to-end transaction fraud detection: behavioural feature engineering, a supervised
+classifier, unsupervised anomaly detection, behavioural segmentation, cost-based decision
+thresholds, explainability, drift monitoring, and both real-time and batch scoring paths.
+
+Built around one idea: **a fraud model is a decision system, not a leaderboard entry.** The
+score is the easy part. Everything that makes it usable — what the threshold should be, what
+a false positive costs, which attacks are being missed, whether the model still works next
+month — is the actual work, and this repository is organised around those questions.
+
+---
+
+## Headline results
+
+Measured on a held-out **time-based** test fold. One run, no cherry-picking: every number
+here is reproducible with the command below and is written to `reports/metrics.json`.
+
+| | |
+|---|---|
+| Transactions | 1,211,061 over 90 days, 8,000 cards, 1,500 merchants |
+| Fraud rate | 1.71% (20,862 cases) |
+| Features | 32, all causal |
+| **Test PR-AUC** | **0.754** (95% CI 0.742–0.767) |
+| Test ROC-AUC | 0.905 |
+| Lift, top decile | 8.3× base rate |
+| Train → test PR-AUC gap | 0.028 |
+| Pipeline runtime | 75s on 2 CPU cores |
+
+At a **1% review rate** — one analyst queue of ~130 alerts/day:
+
+| Review rate | Precision | Recall | Alerts per catch |
+|---|---|---|---|
+| 0.5% | 1.000 | 0.297 | 1.00 |
+| **1.0%** | **0.980** | **0.582** | **1.02** |
+| 2.0% | 0.612 | 0.726 | 1.64 |
+| 5.0% | 0.276 | 0.819 | 3.62 |
+
+Value-weighted recall at 1% is **0.604** against a count recall of 0.582 — the model skews
+slightly toward catching larger fraud, which is what a loss report cares about.
+
+### Honest caveats, stated up front
+
+- **The data is synthetic.** A generator produces it, with four fraud mechanisms and a
+  deliberate noise floor. The same pipeline on IEEE-CIS would score materially lower, because
+  real fraud is messier than any generator. Swap the dataset with `--source ieee`; the
+  pipeline is dataset-agnostic by design.
+- **One feature does a lot of the work.** Permutation importance puts
+  `is_new_device_for_card` at a 0.59 PR-AUC drop, far ahead of everything else. That is a
+  concentration risk: in production, an attacker who reuses a known device degrades this
+  model sharply. It is a property of the generator, and the kind of dependency worth finding
+  before deployment rather than after.
+- **The reported backend is scikit-learn's histogram GBDT**, not XGBoost. Both XGBoost and
+  LightGBM are in `requirements.txt` and the code selects them when installed; the reference
+  run was produced in an environment without them, and `reports/metrics.json` records which
+  backend generated every number.
+
+---
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+python pipelines/run_training.py            # full run, writes reports/metrics.json
+pytest tests/ -v                            # leakage and correctness tests
+uvicorn src.serving.api:app --reload        # real-time scoring service
+```
+
+```bash
+# Smaller/faster run, or a real dataset
+python pipelines/run_training.py --cards 1500 --days 60
+python pipelines/run_training.py --source ieee --data-dir data
+```
+
+**Real datasets** (manual download — neither is committed):
+- IEEE-CIS: Kaggle competition `ieee-fraud-detection` → `data/train_transaction.csv`, `data/train_identity.csv`
+- ULB: Kaggle dataset `creditcardfraud` → `data/creditcard.csv` (PCA-anonymised, so entity features are skipped)
+
+---
+
+## The part that matters most: no leakage
+
+Fraud features are almost all entity aggregates — "how much has this card spent today". The
+natural pandas idioms for them (`groupby().transform('mean')`, `rolling()` with its default
+`closed='right'`) **all include the current row**. On a fraud dataset that leak is
+catastrophic and silent: a burst of 15 card-testing transactions makes every member of the
+burst look anomalous *because the other 14 are in its own window*. Offline PR-AUC jumps,
+production performance does not move.
+
+Every window aggregate here uses `closed='left'`; every cumulative statistic is built from
+`cumsum() - current_value`; every "first seen" flag updates its state *after* emitting the
+row.
+
+This is enforced by test, not by convention. The central one:
+
+```python
+def test_features_are_truncation_invariant(ledger):
+    """If a feature uses only the past, deleting the future must not change it."""
+```
+
+If any feature depends on data after row *i*, truncating the ledger at *i* changes its value
+and the test fails, naming the column and row. Eight more tests cover window arithmetic
+against a brute-force recount, novelty flags firing exactly once, and split disjointness.
+
+**Two real bugs this process caught**, both of which would have produced impressive and
+worthless numbers:
+
+1. Merchant-compromise fraud is injected 1–14 days *after* the transaction that exposed the
+   card. Fraud scheduled from the final fortnight landed beyond the generated window, so the
+   tail of the ledger was nothing but fraud — the test fold came out as 58 rows, 100% fraud,
+   scoring a meaningless PR-AUC of 1.0. Fixed by generating a wider window and trimming
+   both ends (`GeneratorConfig.warmup_days`).
+2. Legitimate traffic was given only two devices per card, ever. That made
+   `is_new_device_for_card` almost a label — real cardholders replace phones, clear cookies
+   and borrow laptops. Adding 9% device churn dropped test PR-AUC from 0.88 to 0.72 on the
+   small configuration. The second number is the honest one.
+
+---
+
+## Architecture
+
+```
+src/
+├── data/
+│   ├── synthetic.py          Transaction generator: 4 fraud mechanisms + noise floor
+│   └── loaders.py            Pluggable sources (synthetic | ieee | ulb) → one schema
+├── features/
+│   ├── behavioral.py         32 causal features: velocity, novelty, entity z-scores
+│   └── spark_features.py     The same definitions as PySpark window functions
+├── models/
+│   ├── supervised.py         GBDT + temporal split + imbalance reweighting
+│   ├── anomaly.py            Isolation Forest + robust-z (MAD) statistical detection
+│   └── segmentation.py       K-Means behavioural segmentation of cardholders
+├── evaluation/
+│   ├── metrics.py            PR-AUC, lift, operating points, value-weighted recall
+│   ├── thresholds.py         Isotonic calibration + cost-based threshold selection
+│   ├── statistical_tests.py  Mann-Whitney, two-proportion, chi-square, BH correction
+│   └── error_analysis.py     FP/FN root-cause grouping by attack pattern
+├── explainability/explain.py SHAP, with permutation-importance fallback
+├── monitoring/drift.py       PSI, KS, score drift, performance decay over time
+└── serving/
+    ├── api.py                FastAPI real-time scoring + online feature state
+    └── batch.py              Batch scoring + capacity-capped review queue
+```
+
+---
+
+## Findings the pipeline produces
+
+### 1. Recall by attack pattern — where aggregate metrics hide the truth
+
+An overall recall of 0.58 is four very different stories:
+
+| Pattern | Test cases | Recall @1% | Verdict |
+|---|---|---|---|
+| Card testing | 749 | 0.920 | Working — velocity features express it well |
+| Account takeover | 887 | 0.728 | Partial |
+| Merchant compromise | 893 | 0.526 | Partial — needs merchant-side signal |
+| Unpatterned | 572 | 0.000 | **Irreducible** |
+
+The last row is the useful one. That fraud is injected with no learnable signature — a
+stolen card used once, carefully, at an ordinary merchant for an ordinary amount. Its recall
+is the designed floor, not a defect, and the correct engineering decision is to stop
+optimising against it. Mistaking an irreducible floor for a feature gap is the standard way
+modelling effort gets wasted.
+
+### 2. Segment fraud rates justify per-segment thresholds
+
+K-Means on cardholder behaviour, with fraud rates tested against the pooled remainder and
+Benjamini-Hochberg-corrected:
+
+| Segment | Cards | Median txns | Test fraud rate | Rate ratio | Significant |
+|---|---|---|---|---|---|
+| 3 — dormant | 673 | 18 | 5.04% | 3.09× | yes |
+| 0 — light | 1,631 | 45 | 3.07% | 1.98× | yes |
+| 2 — moderate | 2,161 | 89 | 1.90% | 1.18× | yes |
+| 4 — frequent | 2,058 | 112 | 1.62% | 0.94× | no |
+| 1 — heavy | 1,477 | 205 | 1.13% | 0.56× | yes |
+
+Low-activity cards carry ~4.5× the fraud rate of heavy users. A single global threshold
+under-serves them, which is the argument for segment-specific thresholds.
+
+**On choosing k:** silhouette peaks at k=2, the usual outcome on heavy-tailed behavioural
+data, and splits cards into little more than "active" and "inactive". k=5 was chosen as the
+largest k where every segment stays big enough to set a threshold on and the segments
+describe recognisable populations. That is a judgement call and is labelled as one in the
+code rather than presented as an optimum.
+
+### 3. The threshold is an economic choice, not an F1 maximum
+
+Maximising F1 silently asserts that a false positive and a false negative cost the same.
+In payments they differ by an order of magnitude and the false-negative cost is
+*per-transaction*, so the optimum cannot be read off a PR curve.
+
+`CostModel` states the assumptions — 85% fraud loss rate, $4.50 review cost, $22
+false-decline cost, 60% decline rate on alert — and `expected_cost_curve` evaluates realised
+cost row by row against held-out labels.
+
+Because the classifier is trained with a reweighted loss, its scores rank well but are
+**not probabilities**. Expected-cost arithmetic multiplies a probability by an amount, so
+isotonic calibration is fitted on the validation fold first. Isotonic over Platt because the
+distortion from reweighting is monotone but not sigmoid-shaped.
+
+Sensitivity to the softest input — the $22 false-decline cost, which is an estimate with
+wide error bars:
+
+| False-decline cost | Alert rate | Precision | Recall |
+|---|---|---|---|
+| $11 (0.5×) | 1.61% | 0.744 | 0.689 |
+| $22 (1×) | 1.49% | 0.786 | 0.676 |
+| $44 (2×) | 1.22% | 0.898 | 0.632 |
+| $88 (4×) | 1.18% | 0.913 | 0.622 |
+
+An 8× swing in the assumption moves the alert rate by a third and recall by 7 points. Stable
+enough that the choice is defensible; not so stable that the number can be ignored.
+
+### 4. Interpretable flags, including one that does not work
+
+Statistical flags are reported next to the learned score, because an analyst needs a reason
+in words:
+
+| Flag | Fires on | Fraud rate when fired |
+|---|---|---|
+| Velocity burst (≥5 txns/hour) | 0.24% | **99.5%** |
+| Geography jump (<6h) | 0.07% | 52.6% |
+| Amount outlier (robust z > 3.5) | 4.90% | 3.4% |
+| Merchant spike | 0.50% | 0.2% |
+
+The merchant-spike flag is reported because it was built and measured, and it is close to
+useless as specified — its threshold sits at the 99.5th percentile of a feature whose
+high values are mostly just popular merchants. Keeping a negative result visible is cheaper
+than letting someone rebuild it.
+
+Robust z-score uses median and MAD rather than mean and standard deviation: a card whose
+history already contains fraud has an inflated standard deviation, which masks exactly the
+transactions you want to find. MAD has a 50% breakdown point; standard deviation has none.
+
+### 5. Monitoring that does not wait for labels
+
+Chargebacks take 30–90 days, so measured performance decay arrives after the losses are
+booked. The monitoring is ordered by how early it fires: score-distribution drift (no labels
+needed) → feature drift, to localise the cause → performance decay, which is what you care
+about and see last.
+
+Train → test score drift on this run: PSI 0.038 ("stable"), but the KS test returns
+p ≈ 0. That disagreement is the point — at 180k rows KS detects commercially irrelevant
+shifts, so a feature is only flagged when **both** PSI ≥ 0.10 and KS p < 0.01.
+
+---
+
+## Design decisions worth defending
+
+Each of these is a place where the obvious choice is wrong, and the reasoning is written in
+the module docstring rather than left implicit.
+
+| Decision | Why not the default |
+|---|---|
+| Temporal split | A random split puts the same attack episode on both sides of the boundary. Fraud arrives in correlated bursts, so random CV scores partly-memorised episodes. |
+| Reweighting, not SMOTE | At 1.7% positives with correlated entity-aggregate features, synthetic minority points land *between* real fraud rows and make the boundary look cleaner than it is. |
+| PR-AUC over ROC-AUC | At a 1.7% base rate, ROC-AUC is dominated by true negatives and stays comfortable while usable precision is poor. |
+| Isotonic calibration | Reweighting leaves scores non-probabilistic. Any expected-loss arithmetic on uncalibrated scores is nonsense. |
+| Metrics always at a review volume | A fraud team reviews a fixed number of alerts. "Precision 0.98" means nothing without the alert rate. |
+| BH correction | Screening 32 features at α=0.05 yields ~1.6 false positives by construction. FDR is the right target for screening; Bonferroni is too conservative when several effects are real. |
+| Effect size next to every p-value | At n=850k almost everything is significant. Rank-biserial correlation separates "not zero" from "worth acting on". |
+| Capacity-constrained threshold | Review capacity is usually the binding constraint, and a cost-optimal threshold that floods an unstaffable queue is not an answer. |
+| `closed='left'` everywhere | The pandas default includes the current row. See the leakage section. |
+| Unsupervised layer fitted on train only | Fitting "normal" on all data lets the future define the baseline — a quiet leak. |
+
+---
+
+## Known limitations
+
+- **Synthetic data inflates the metrics.** Stated above and worth repeating.
+- **Anomaly detection underperforms badly here** — Isolation Forest reaches PR-AUC 0.189
+  against the classifier's 0.754. That is expected and not a defect: it is label-free, so its
+  value is covering attacks absent from the training labels, which a dataset whose patterns
+  are all represented in training cannot demonstrate. Showing it as a win would require a
+  held-out novel attack type.
+- **The bootstrap CI is optimistic.** It resamples rows independently, which understates
+  uncertainty when fraud arrives in correlated episodes. A block bootstrap over time would be
+  stricter.
+- **The online feature store is in-process.** `FeatureState` in `serving/api.py` is a
+  stand-in for Redis or a real feature store, and documents its two known divergences from
+  the batch path (a 512-event cap per card, and append-not-insert on out-of-order arrivals)
+  rather than hiding them. Training/serving skew is the main production risk in a system like
+  this and the right fix is one shared feature library called by both paths.
+- **The Spark path is not run by default.** `spark_features.py` expresses the same
+  definitions as window functions, with the `rangeBetween(-86400, -1)` boundary that
+  corresponds to `closed='left'`. Verifying parity needs PySpark installed.
+- **No hyperparameter search.** Defaults are sensible starting points, not tuned values. The
+  decision threshold is what was optimised, because it moves the business outcome far more
+  than tree depth does.
+
+---
+
+## Reproducibility
+
+`reports/metrics.json` carries the full reference run: every metric above, the exact
+arguments, Python version, and the installed version of every relevant package — including
+which gradient-boosting backend produced the numbers. All randomness is seeded.

@@ -1,0 +1,28 @@
+# Core — the pipeline runs end to end with only these.
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.4
+scipy>=1.11
+matplotlib>=3.8
+
+# Optional: stronger gradient boosting.
+# The pipeline falls back to sklearn's HistGradientBoostingClassifier when
+# neither is present, and records which backend produced the metrics.
+xgboost>=2.0
+lightgbm>=4.1
+
+# Optional: SHAP attribution. Without it, explainability falls back to
+# permutation importance (global) and robust deviation (local), labelled as such.
+shap>=0.44
+
+# Optional: distributed feature engineering (src/features/spark_features.py)
+# and the parity test against the pandas path.
+pyspark>=3.5
+
+# Optional: real-time scoring service (src/serving/api.py).
+fastapi>=0.110
+uvicorn>=0.27
+pydantic>=2.6
+
+# Dev
+pytest>=8.0
