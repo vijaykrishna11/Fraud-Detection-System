@@ -15,6 +15,7 @@ month — is the actual work, and this repository is organised around those ques
 
 Measured on a held-out **time-based** test fold. One run, no cherry-picking: every number
 here is reproducible with the command below and is written to `reports/metrics.json`.
+Results on the real IEEE-CIS data follow in [Real data](#real-data-ieee-cis).
 
 | | |
 |---|---|
@@ -43,9 +44,8 @@ slightly toward catching larger fraud, which is what a loss report cares about.
 ### Honest caveats, stated up front
 
 - **The data is synthetic.** A generator produces it, with four fraud mechanisms and a
-  deliberate noise floor. The same pipeline on IEEE-CIS would score materially lower, because
-  real fraud is messier than any generator. Swap the dataset with `--source ieee`; the
-  pipeline is dataset-agnostic by design.
+  deliberate noise floor. On the real IEEE-CIS data the same pipeline scores lower, as real
+  fraud is messier than any generator: see [Real data](#real-data-ieee-cis).
 - **One feature does a lot of the work.** SHAP puts `is_new_device_for_card` at a mean
   |SHAP| of 1.21, more than five times the next feature (0.23).
   (The scikit-learn backend, which falls back to permutation importance, agrees: a 0.59
@@ -57,6 +57,66 @@ slightly toward catching larger fraud, which is what a loss report cares about.
   0.758 on test. scikit-learn's histogram GBDT (`--backend sklearn`) has a smaller gap
   (0.036) at almost the same test score (0.755). `reports/metrics.json` records which backend
   produced every number.
+
+## Real data: IEEE-CIS
+
+The same pipeline on Vesta's IEEE-CIS transactions (Kaggle `ieee-fraud-detection`), with the
+503-feature set described [below](#ieee-cis-what-the-real-data-path-adds). Same rules: a
+time-based split, encodings fitted on the training months only, the threshold chosen on
+validation, and the test month touched once. Every number is from `reports/ieee/metrics.json`.
+
+| | |
+|---|---|
+| Transactions | 590,540 over six months (Dec 2017 – Jun 2018, as reconstructed) |
+| Fraud rate | 3.50% (20,663 cases) |
+| Split | train 438,125 · validation 75,560 · test 76,855 (the last four weeks) |
+| Features | 503: 32 behavioural + 471 raw and encoded IEEE-CIS columns |
+| Model | XGBoost |
+| **Test PR-AUC** | **0.546** (95% CI 0.528–0.564), against a 0.035 base rate |
+| Test ROC-AUC | 0.908 |
+| Lift, top decile / top 1% | 7.2× / 25.3× base rate |
+| Same pipeline, 9 mapped columns only | test PR-AUC ≈ 0.14 (XGBoost and sklearn alike) |
+| Pipeline runtime | ~5 minutes on a Windows PC |
+
+| Review rate | Precision | Recall | Alerts per catch |
+|---|---|---|---|
+| 0.5% | 0.922 | 0.132 | 1.08 |
+| **1.0%** | **0.883** | **0.253** | **1.13** |
+| 2.0% | 0.727 | 0.417 | 1.38 |
+| 5.0% | 0.410 | 0.587 | 2.44 |
+| 10.0% | 0.252 | 0.722 | 3.97 |
+
+The threshold picked on validation for a 1% queue held on the unseen test month: 1.02% of
+traffic alerted, precision 0.882, recall 0.257. With review capacity unconstrained, the
+cost-minimising threshold alerts on 4.5% of validation traffic and cuts expected fraud
+and review cost by **49.7%** against having no model, under the stated cost assumptions.
+
+What the real data says that the synthetic data could not:
+
+- **The train → test gap is large: 0.967 → 0.546 PR-AUC (0.42).** Validation sits at 0.606,
+  so most of the gap is memorisation of the training months, not drift. The tree settings
+  (depth 8, 600 rounds) were set once from the data's shape and never tuned; early stopping
+  and stronger regularisation on the validation fold are the obvious next step.
+- **At a 1% queue the model catches small fraud first.** Value-weighted recall is 0.157
+  against a count recall of 0.253. A loss-focused queue would rank by expected loss
+  (probability × amount), not by probability.
+- **New customers are where the fraud is.** 65% of test transactions come from customer keys
+  never seen in training, and they carry 4.4% fraud against 1.7% for known keys (2.6×,
+  q < 0.001). Behavioural history cannot help there; first-transaction features have to.
+- **The Isolation Forest is barely better than random here**: PR-AUC 0.055 against a 0.035
+  base rate. Label-free detection on anonymised columns is weak; it stays in the pipeline
+  as a check for attack types missing from the labels, not as a detector.
+- **Score drift is low but feature drift is not.** Score PSI from training to test is 0.056
+  (stable), while the merchant-side counters (on this dataset, the purchaser's email
+  domain) drift heavily (PSI up to 3.6), because their cumulative counts grow with time.
+  They are candidates for rate-normalising.
+- **SHAP spreads the weight**: the top features are C13, the customer-key and `card1`
+  frequencies, `D1_norm` and the merchant amount ratio, with no single feature dominating,
+  unlike the synthetic run.
+
+Not exercised on IEEE-CIS: the Spark feature path and the real-time API both cover the 32
+behavioural features only, and the API refuses a model trained on the wider set. Per-pattern
+recall is not available, because the dataset carries no attack labels.
 
 ---
 
@@ -115,9 +175,8 @@ The 32 behavioural features are built exactly as before, so the synthetic result
 change. A model trained this way writes `artifacts/model_ieee.pkl`, never `model.pkl`: the
 real-time API computes only the behavioural features, and refuses a bundle trained on others.
 
-On a full-size file (590,540 rows) the full feature set peaks at about 5.5 GB of memory and
-takes about 2.5 minutes on 4 cores. On a machine with 8 GB, `--ieee-features no-v` drops
-V1–V339 and peaks at about 2.5 GB. `--ieee-features behavioural` reproduces the nine-column
+On a full-size file (590,540 rows) the full feature set peaks at about 5.5 GB of memory. On a
+machine with 8 GB, `--ieee-features no-v` drops V1–V339 and peaks at about 2.5 GB. `--ieee-features behavioural` reproduces the nine-column
 baseline.
 
 ---
