@@ -49,10 +49,15 @@ def _load_ieee(data_dir: Path) -> pd.DataFrame:
     is what the community conventionally uses for entity-level aggregation.
     Treat per-card features built on it as approximate.
     """
-    tx = pd.read_csv(data_dir / "train_transaction.csv")
+    # train_transaction.csv has ~390 columns, most of them anonymised V-features
+    # this pipeline does not use. Reading only the mapped columns keeps memory
+    # under 1 GB instead of several.
+    wanted = {"TransactionID", "TransactionDT", "TransactionAmt", "ProductCD",
+              "card1", "addr1", "D1", "P_emaildomain", "isFraud"}
+    tx = pd.read_csv(data_dir / "train_transaction.csv", usecols=lambda c: c in wanted)
     ident_path = data_dir / "train_identity.csv"
     if ident_path.exists():
-        ident = pd.read_csv(ident_path)
+        ident = pd.read_csv(ident_path, usecols=["TransactionID", "DeviceInfo"])
         tx = tx.merge(ident, on="TransactionID", how="left")
 
     # TransactionDT is seconds from an unstated reference point.
@@ -68,7 +73,12 @@ def _load_ieee(data_dir: Path) -> pd.DataFrame:
             "country": "US",
             "state": tx.get("addr1", pd.Series(index=tx.index)).fillna(-1).astype(int).astype(str),
             "channel": "online",
-            "device_id": tx.get("DeviceInfo", pd.Series(index=tx.index)).fillna("unknown"),
+            # Missing stays missing: filling it with "unknown" would make every
+            # identity-less transaction share one "device" per card.
+            # DeviceInfo is a device *model* string, not a device ID, so
+            # is_new_device_for_card means "new device type" on this dataset.
+            "device_id": tx.get("DeviceInfo", pd.Series(index=tx.index, dtype=object))
+                .astype(object).where(lambda s: s.notna(), None),
             "tenure_days": tx.get("D1", pd.Series(index=tx.index)).fillna(0).astype(float),
             "home_state": tx.get("addr1", pd.Series(index=tx.index)).fillna(-1).astype(int).astype(str),
             "is_fraud": tx["isFraud"].astype(int),
