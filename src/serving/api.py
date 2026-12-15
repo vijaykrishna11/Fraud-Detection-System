@@ -331,7 +331,17 @@ def load_artifact(path: str | os.PathLike | None = None) -> dict | None:
     if not os.path.exists(path):
         return None
     with open(path, "rb") as fh:
-        return pickle.load(fh)
+        bundle = pickle.load(fh)
+    # The online store computes the 32 behavioural features only. A model
+    # trained on IEEE-CIS raw columns needs inputs this service never sees.
+    if list(bundle.get("features", FEATURE_COLUMNS)) != list(FEATURE_COLUMNS):
+        raise ValueError(
+            f"{path} was trained on {len(bundle['features'])} features "
+            f"(source={bundle.get('source', '?')}); this service serves the "
+            f"{len(FEATURE_COLUMNS)} behavioural features. Train with "
+            "--source synthetic for the API."
+        )
+    return bundle
 
 
 def _app_from_artifact():

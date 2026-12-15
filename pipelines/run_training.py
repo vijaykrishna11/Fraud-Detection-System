@@ -25,11 +25,17 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import pickle
 import platform
 import sys
 import time
 from pathlib import Path
+
+# joblib (used by scikit-learn) shells out to count physical cores and prints
+# a long traceback on Windows when it can't. Telling it the count up front
+# skips that probe; it changes nothing about the results.
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(os.cpu_count() or 1))
 
 import numpy as np
 import pandas as pd
@@ -38,13 +44,14 @@ from sklearn.metrics import average_precision_score
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.data.loaders import load_transactions  # noqa: E402
+from src.data.loaders import CANONICAL_COLUMNS, load_transactions  # noqa: E402
 from src.evaluation import error_analysis as ea  # noqa: E402
 from src.evaluation import metrics as mt  # noqa: E402
 from src.evaluation import statistical_tests as st  # noqa: E402
 from src.evaluation import thresholds as th  # noqa: E402
 from src.explainability.explain import global_importance  # noqa: E402
 from src.features.behavioral import FEATURE_COLUMNS, build_features, feature_matrix  # noqa: E402
+from src.features.ieee import IEEEFeatureEncoder  # noqa: E402
 from src.models.anomaly import AnomalyDetector, statistical_anomaly_flags  # noqa: E402
 from src.models.segmentation import (  # noqa: E402
     BehavioralSegmenter, build_card_profiles, choose_k,
@@ -87,6 +94,10 @@ def main() -> dict:
     ap.add_argument("--out", default=str(ROOT / "reports"))
     ap.add_argument("--artifact-dir", default=str(ROOT / "artifacts"),
                     help="where the model bundle for the real-time service is written")
+    ap.add_argument("--ieee-features", default="full", choices=["full", "no-v", "behavioural"],
+                    help="IEEE-CIS only: 'full' adds every allow-listed raw column; "
+                         "'no-v' leaves out V1-V339 (about a third of the memory); "
+                         "'behavioural' uses the 32 canonical features alone")
     args = ap.parse_args()
 
     out_dir = Path(args.out)
@@ -96,7 +107,12 @@ def main() -> dict:
 
     # -- load ----------------------------------------------------------
     logger.info("loading ledger (source=%s)", args.source)
-    kwargs = {"n_cards": args.cards, "n_days": args.days} if args.source == "synthetic" else {}
+    if args.source == "synthetic":
+        kwargs = {"n_cards": args.cards, "n_days": args.days}
+    elif args.source == "ieee":
+        kwargs = {"include_v": args.ieee_features == "full"}
+    else:
+        kwargs = {}
     ledger = load_transactions(args.source, data_dir=args.data_dir, **kwargs)
     report["data"] = {
         "source": args.source,
@@ -115,20 +131,55 @@ def main() -> dict:
     # -- features ------------------------------------------------------
     logger.info("building features")
     t0 = time.time()
-    features = build_features(ledger)
-    X = feature_matrix(features)
-    y = features["is_fraud"].to_numpy().astype(int)
-    report["data"]["feature_build_seconds"] = round(time.time() - t0, 2)
-    report["data"]["n_features"] = len(FEATURE_COLUMNS)
+    use_raw = args.source == "ieee" and args.ieee_features != "behavioural"
+    # Behavioural features need only the canonical columns; copying ~430 raw
+    # columns through every intermediate frame would multiply peak memory.
+    features = build_features(ledger[CANONICAL_COLUMNS] if use_raw else ledger)
 
     # -- split ---------------------------------------------------------
     split = temporal_split(features)
     report["data"]["splits"] = split.describe(features)["parts"]
 
+    # Raw-column encodings are fitted on the training fold only, then applied
+    # unchanged to validation and test.
+    encoder = None
+    model_cols = list(FEATURE_COLUMNS)
+    ledger_test = None
+    if use_raw:
+        encoder = IEEEFeatureEncoder(include_v=args.ieee_features == "full")
+        encoder.fit(ledger.loc[split.train])
+        extras = encoder.transform(ledger)
+        model_cols += encoder.feature_names_
+        logger.info("  %d behavioural + %d IEEE-CIS features",
+                    len(FEATURE_COLUMNS), len(encoder.feature_names_))
+        # The raw columns are ~1 GB on the real file. Only the test rows need
+        # them again (for the batch re-score), so the rest are released here,
+        # and the encoded columns live in the model matrix alone.
+        ledger_test = ledger.loc[split.test]
+        ledger = ledger[CANONICAL_COLUMNS]
+        X = pd.concat([feature_matrix(features), extras], axis=1)
+        del extras
+    else:
+        X = feature_matrix(features)
+    y = features["is_fraud"].to_numpy().astype(int)
+    report["data"]["feature_build_seconds"] = round(time.time() - t0, 2)
+    report["data"]["n_features"] = len(model_cols)
+    if encoder is not None:
+        report["data"]["feature_sets"] = {
+            "behavioural": len(FEATURE_COLUMNS),
+            "ieee_raw_and_encoded": len(encoder.feature_names_),
+            "ieee_features_option": args.ieee_features,
+        }
+
     # -- train ---------------------------------------------------------
     logger.info("training classifier")
     t0 = time.time()
-    clf, scores = train_from_frame(features, split, backend=args.backend)
+    # Wider data, so deeper trees on a column sample. Set once from the shape
+    # of the problem, not tuned against validation or test.
+    params = ({"n_estimators": 600, "max_depth": 8, "learning_rate": 0.05,
+               "colsample_bytree": 0.5} if use_raw else {})
+    clf, scores = train_from_frame(features, split, backend=args.backend,
+                                   feature_cols=model_cols, X=X, **params)
     report["model"] = {
         "backend": clf.backend,
         "train_seconds": round(time.time() - t0, 2),
@@ -304,7 +355,8 @@ def main() -> dict:
 
     # -- explainability -------------------------------------------------------
     logger.info("computing global importance")
-    imp, method = global_importance(clf, X[split.train], y[split.train], sample=4000)
+    imp, method = global_importance(clf, X[split.train], y[split.train],
+                                    sample=2000 if use_raw else 4000)
     report["model"]["importance_method"] = method
     report["model"]["global_importance"] = imp.head(15).to_dict("records")
 
@@ -322,7 +374,10 @@ def main() -> dict:
     ).to_dict("records")
 
     # -- review queue ------------------------------------------------------------
-    scored = score_batch(clf, ledger.loc[split.test], calibrator=calibrator)
+    scored = score_batch(
+        clf, ledger_test if ledger_test is not None else ledger.loc[split.test],
+        calibrator=calibrator, encoder=encoder,
+    )
     daily_rows = len(scored) / max(scored["timestamp"].dt.date.nunique(), 1)
     capacity = max(1, int(daily_rows * args.review_capacity_pct / 100))
     queue = build_review_queue(scored, daily_capacity=capacity)
@@ -332,15 +387,21 @@ def main() -> dict:
     # -- model artefact for the real-time service ------------------------------------
     # The bundle the API loads: model, calibrator and the validation-chosen
     # threshold, so /score makes the same decision the report describes.
+    # Only the synthetic-schema model fits the API's online feature store, so
+    # other sources write under their own name and never replace model.pkl.
     artifact_dir = Path(args.artifact_dir)
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    with open(artifact_dir / "model.pkl", "wb") as fh:
+    artifact_path = artifact_dir / (
+        "model.pkl" if args.source == "synthetic" else f"model_{args.source}.pkl"
+    )
+    with open(artifact_path, "wb") as fh:
         pickle.dump(
             {"model": clf, "calibrator": calibrator, "threshold": float(threshold),
-             "features": list(FEATURE_COLUMNS), "backend": clf.backend},
+             "features": list(model_cols), "backend": clf.backend,
+             "source": args.source, "encoder": encoder},
             fh,
         )
-    logger.info("wrote model artefact to %s", artifact_dir / "model.pkl")
+    logger.info("wrote model artefact to %s", artifact_path)
 
     # -- run metadata --------------------------------------------------------------
     report["run"] = {

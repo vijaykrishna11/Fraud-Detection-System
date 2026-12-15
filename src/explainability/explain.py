@@ -67,19 +67,20 @@ def global_importance(
         else np.arange(len(X))
     )
     Xs = X.iloc[idx]
+    cols = getattr(model, "feature_names", FEATURE_COLUMNS)
 
     if _shap_available():
         try:
             import shap
 
             explainer = shap.TreeExplainer(model.model)
-            values = explainer.shap_values(Xs[FEATURE_COLUMNS])
+            values = explainer.shap_values(Xs[cols])
             if isinstance(values, list):      # older API: one array per class
                 values = values[1]
             table = (
                 pd.DataFrame(
                     {
-                        "feature": FEATURE_COLUMNS,
+                        "feature": cols,
                         "mean_abs_shap": np.abs(values).mean(axis=0),
                         # Sign of the average effect: does a higher value push
                         # the score up or down.
@@ -107,7 +108,7 @@ def global_importance(
 
     ys = np.asarray(y)[idx]
     result = permutation_importance(
-        model.model, Xs[FEATURE_COLUMNS], ys,
+        model.model, Xs[cols], ys,
         scoring=lambda est, Xv, yv: average_precision_score(
             yv, est.predict_proba(Xv)[:, 1]
         ),
@@ -116,7 +117,7 @@ def global_importance(
     table = (
         pd.DataFrame(
             {
-                "feature": FEATURE_COLUMNS,
+                "feature": cols,
                 "pr_auc_drop": result.importances_mean,
                 "std": result.importances_std,
             }
@@ -134,7 +135,8 @@ def explain_transaction(
     model, X: pd.DataFrame, row_index: int, top_n: int = 5
 ) -> tuple[pd.DataFrame, str]:
     """Per-prediction attribution for a single transaction."""
-    row = X.iloc[[row_index]][FEATURE_COLUMNS]
+    cols = getattr(model, "feature_names", FEATURE_COLUMNS)
+    row = X.iloc[[row_index]][cols]
 
     if _shap_available():
         try:
@@ -147,7 +149,7 @@ def explain_transaction(
             contrib = np.asarray(values).reshape(-1)
             table = pd.DataFrame(
                 {
-                    "feature": FEATURE_COLUMNS,
+                    "feature": cols,
                     "value": row.to_numpy().reshape(-1),
                     "contribution": contrib,
                 }
@@ -163,11 +165,11 @@ def explain_transaction(
     # robust units. Not an attribution -- it does not use the model at all --
     # so it is labelled honestly. It still answers "what is unusual here",
     # which is most of what a reviewer needs.
-    med = X[FEATURE_COLUMNS].median()
-    mad = (X[FEATURE_COLUMNS] - med).abs().median().replace(0, np.nan)
+    med = X[cols].median()
+    mad = (X[cols] - med).abs().median().replace(0, np.nan)
     dev = ((row.iloc[0] - med) / mad).fillna(0.0)
     table = pd.DataFrame(
-        {"feature": FEATURE_COLUMNS, "value": row.to_numpy().reshape(-1),
+        {"feature": cols, "value": row.to_numpy().reshape(-1),
          "robust_deviation": dev.to_numpy()}
     )
     table = table.reindex(

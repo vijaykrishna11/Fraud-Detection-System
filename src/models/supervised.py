@@ -136,12 +136,13 @@ def temporal_split(
 class FraudClassifier:
     """Gradient-boosted decision trees over the behavioural feature set."""
 
-    def __init__(self, backend: str = "auto", random_state: int = 42, **params):
+    def __init__(self, backend: str = "auto", random_state: int = 42,
+                 feature_names: list[str] | None = None, **params):
         self.backend = _select_backend(backend)
         self.random_state = random_state
         self.params = params
         self.model = None
-        self.feature_names = list(FEATURE_COLUMNS)
+        self.feature_names = list(feature_names) if feature_names else list(FEATURE_COLUMNS)
 
     def _build(self, pos_weight: float):
         rs = self.random_state
@@ -153,7 +154,7 @@ class FraudClassifier:
                 max_depth=self.params.get("max_depth", 6),
                 learning_rate=self.params.get("learning_rate", 0.06),
                 subsample=0.8,
-                colsample_bytree=0.8,
+                colsample_bytree=self.params.get("colsample_bytree", 0.8),
                 reg_lambda=1.0,
                 scale_pos_weight=pos_weight,
                 eval_metric="aucpr",
@@ -169,7 +170,7 @@ class FraudClassifier:
                 num_leaves=self.params.get("num_leaves", 63),
                 learning_rate=self.params.get("learning_rate", 0.06),
                 subsample=0.8,
-                colsample_bytree=0.8,
+                colsample_bytree=self.params.get("colsample_bytree", 0.8),
                 scale_pos_weight=pos_weight,
                 n_jobs=-1,
                 random_state=rs,
@@ -229,16 +230,22 @@ class FraudClassifier:
 
 
 def train_from_frame(
-    features: pd.DataFrame, split: SplitIndex, backend: str = "auto", **params
+    features: pd.DataFrame, split: SplitIndex, backend: str = "auto",
+    feature_cols: list[str] | None = None, X: pd.DataFrame | None = None, **params
 ) -> tuple[FraudClassifier, dict[str, np.ndarray]]:
     """Fit on the train fold and score every fold.
 
     Returns the fitted model and a dict of fold -> predicted probability.
+    ``feature_cols`` defaults to the behavioural set. Pass a prebuilt model
+    matrix as ``X`` to avoid building a second copy of a wide one.
     """
-    X = feature_matrix(features)
+    if X is None:
+        X = feature_matrix(features, feature_cols)
     y = features["is_fraud"].to_numpy().astype(int)
 
-    clf = FraudClassifier(backend=backend, **params).fit(X[split.train], y[split.train])
+    clf = FraudClassifier(backend=backend, feature_names=feature_cols, **params).fit(
+        X[split.train], y[split.train]
+    )
     scores = {
         "train": clf.predict_proba(X[split.train]),
         "val": clf.predict_proba(X[split.val]),

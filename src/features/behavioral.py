@@ -352,6 +352,15 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def feature_matrix(df: pd.DataFrame) -> pd.DataFrame:
-    """Just the model-input columns, in a fixed order."""
-    return df[FEATURE_COLUMNS].astype(float).fillna(0.0)
+def feature_matrix(df: pd.DataFrame, columns: list[str] | None = None) -> pd.DataFrame:
+    """Just the model-input columns, in a fixed order.
+
+    With ``columns`` given (the IEEE-CIS path), the behavioural columns are
+    prepared as usual and any extra columns are passed through as float32
+    with their missing values intact, for the GBDT to route.
+    """
+    base = df[FEATURE_COLUMNS].astype(float).fillna(0.0)
+    if columns is None or list(columns) == FEATURE_COLUMNS:
+        return base
+    extra = [c for c in columns if c not in FEATURE_COLUMNS]
+    return pd.concat([base, df[extra].astype(np.float32)], axis=1)[list(columns)]

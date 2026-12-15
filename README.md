@@ -92,6 +92,34 @@ python pipelines/run_training.py --source ieee --data-dir data
 - IEEE-CIS: Kaggle competition `ieee-fraud-detection` → `data/train_transaction.csv`, `data/train_identity.csv`
 - ULB: Kaggle dataset `creditcardfraud` → `data/creditcard.csv` (PCA-anonymised, so entity features are skipped)
 
+### IEEE-CIS: what the real-data path adds
+
+Mapping IEEE-CIS onto the canonical schema alone keeps nine of its ~430 columns, and a run on
+those scores a test PR-AUC of about 0.14 with either XGBoost or the sklearn GBDT: the model
+was never the bottleneck. `src/features/ieee.py` adds the rest back, 471 columns in all:
+
+- **Raw columns from an explicit allow-list**: card and address attributes, distances,
+  C1–C14 counts, M1–M9 match flags, V1–V339 and the identity fields. `TransactionDT` is
+  left out on purpose: it is a clock, and a split on it does not carry into a later period.
+- **Category codes and frequency encodings, fitted on the training fold only** and applied
+  unchanged to validation and test, so a value first seen in test gets code −1 and frequency
+  0. (Kaggle solutions usually count frequencies over train and test together; that uses the
+  test period's distribution, and this pipeline does not.)
+- **`D{n}_norm = day − D{n}`**: the D columns are "days since an event" and grow with time;
+  subtracting gives the day the event happened, which is stable per account.
+- **A better customer key**: `card_id = card1 + addr1 + D1_norm` instead of `card1` alone,
+  so velocity and novelty features aggregate over something closer to one account.
+- **Missing stays missing**: all three GBDT backends route NaN natively.
+
+The 32 behavioural features are built exactly as before, so the synthetic results above do not
+change. A model trained this way writes `artifacts/model_ieee.pkl`, never `model.pkl`: the
+real-time API computes only the behavioural features, and refuses a bundle trained on others.
+
+On a full-size file (590,540 rows) the full feature set peaks at about 5.5 GB of memory and
+takes about 2.5 minutes on 4 cores. On a machine with 8 GB, `--ieee-features no-v` drops
+V1–V339 and peaks at about 2.5 GB. `--ieee-features behavioural` reproduces the nine-column
+baseline.
+
 ---
 
 ## The part that matters most: no leakage
@@ -118,8 +146,10 @@ If any feature depends on data after row *i*, truncating the ledger at *i* chang
 and the test fails, naming the column and row. Eight more tests cover window arithmetic
 against a brute-force recount, novelty flags firing exactly once, and split disjointness.
 Beyond leakage, 33 parity tests check the Spark path against pandas column by column, and 8
-serving tests replay a ledger through the online feature state and exercise the HTTP API
-(50 tests in total).
+serving tests replay a ledger through the online feature state and exercise the HTTP API.
+Eleven more cover the IEEE-CIS path: the column allow-list, a card key that is never missing,
+encodings fitted on the training fold only, an API that refuses an IEEE-trained model, and that
+nothing there needs PySpark (61 tests in total).
 
 **Two real bugs this process caught**, both of which would have produced impressive and
 worthless numbers:
@@ -172,6 +202,7 @@ src/
 │   └── loaders.py            Pluggable sources (synthetic | ieee | ulb) → one schema
 ├── features/
 │   ├── behavioral.py         32 causal features: velocity, novelty, entity z-scores
+│   ├── ieee.py               IEEE-CIS raw columns, train-fold encodings, D normalisation
 │   └── spark_features.py     The same definitions as PySpark window functions
 ├── models/
 │   ├── supervised.py         GBDT + temporal split + imbalance reweighting

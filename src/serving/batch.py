@@ -29,10 +29,21 @@ from ..features.behavioral import build_features, feature_matrix
 logger = logging.getLogger(__name__)
 
 
-def score_batch(model, ledger: pd.DataFrame, calibrator=None) -> pd.DataFrame:
-    """Score a ledger and return per-transaction scores."""
-    features = build_features(ledger)
-    X = feature_matrix(features)
+def score_batch(model, ledger: pd.DataFrame, calibrator=None, encoder=None) -> pd.DataFrame:
+    """Score a ledger and return per-transaction scores.
+
+    ``encoder`` is the fitted ``IEEEFeatureEncoder`` for models trained on
+    IEEE-CIS raw columns; leave it out for the behavioural-only model.
+    """
+    base = ledger
+    if encoder is not None:
+        from ..data.loaders import CANONICAL_COLUMNS
+
+        base = ledger[CANONICAL_COLUMNS]
+    features = build_features(base)
+    if encoder is not None:
+        features = pd.concat([features, encoder.transform(ledger)], axis=1)
+    X = feature_matrix(features, getattr(model, "feature_names", None))
     raw = model.predict_proba(X)
 
     out = features[["transaction_id", "timestamp", "card_id", "merchant_id", "amount"]].copy()
