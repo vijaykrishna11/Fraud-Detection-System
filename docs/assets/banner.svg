@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="Fraud Detection System">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#450a0a"/><stop offset="1" stop-color="#dc2626"/></linearGradient></defs>
+<rect width="1200" height="300" rx="24" fill="url(#g)"/>
+<circle cx="1050" cy="60" r="140" fill="#ffffff" opacity="0.08"><animate attributeName="r" values="120;150;120" dur="6s" repeatCount="indefinite"/></circle>
+<circle cx="150" cy="280" r="110" fill="#ffffff" opacity="0.06"><animate attributeName="r" values="95;125;95" dur="7s" repeatCount="indefinite"/></circle>
+<g fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="2"><path d="M60 235 H420"><animate attributeName="stroke-dasharray" values="0 360;360 0" dur="3s" repeatCount="indefinite"/></path></g>
+<circle r="7" fill="#ffffff"><animateMotion dur="5s" repeatCount="indefinite" path="M60 235 H1140"/></circle>
+<text x="60" y="118" font-family="Segoe UI,Helvetica,Arial,sans-serif" font-size="54" font-weight="700" fill="#ffffff">Fraud Detection System</text>
+<text x="60" y="168" font-family="Segoe UI,Helvetica,Arial,sans-serif" font-size="25" fill="#ffffff" opacity="0.92">A fraud model is a decision system, not a leaderboard entry</text>
+<text x="60" y="215" font-family="Segoe UI,Helvetica,Arial,sans-serif" font-size="19" fill="#ffffff" opacity="0.75">vijaykrishna11 · built end to end · numbers linked to evidence</text>
+</svg>

@@ -1,3 +1,6 @@
+<!-- Portfolio visual header: insert at top of README.md, above existing title. Keep existing content below. -->
+![Fraud Detection System](docs/assets/banner.svg)
+
 # Real-Time Fraud Detection and Anomaly Detection System
 
 End-to-end transaction fraud detection: behavioural feature engineering, a supervised
