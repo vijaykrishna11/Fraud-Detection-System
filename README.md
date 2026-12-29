@@ -1,18 +1,70 @@
-<!-- Portfolio visual header: insert at top of README.md, above existing title. Keep existing content below. -->
-![Fraud Detection System](docs/assets/banner.svg)
+![The Night Watch — a detective cat watches a river of transactions in a noir city, one red fish leaping out (illustration)](docs/assets/hero-illustration.png)
 
 # Real-Time Fraud Detection and Anomaly Detection System
 
-End-to-end transaction fraud detection: behavioural feature engineering, a supervised
-classifier, unsupervised anomaly detection, behavioural segmentation, cost-based decision
-thresholds, explainability, drift monitoring, and both real-time and batch scoring paths.
+### A river of transactions flows past. A few fish do not belong. This system spots them — and explains itself.
 
-Built around one idea: **a fraud model is a decision system, not a leaderboard entry.** The
-score is the easy part. Everything that makes it usable — what the threshold should be, what
-a false positive costs, which attacks are being missed, whether the model still works next
-month — is the actual work, and this repository is organised around those questions.
+[▶ Take the interactive night-watch tour](docs/walkthrough.html)
+
+![Animated noir scene — detective cat, transaction river, and a suspicious red fish jumping and being flagged](docs/assets/scene.svg)
+
+## Tonight, in plain words
+
+Every card payment is a fish in a fast river. Almost all of them are ordinary. A tiny fraction are stolen cards, account takeovers, or test charges probing whether a card still works. A human analyst can only look at a small queue each day — so the real questions are: **which transactions deserve that queue, what does a false alarm cost, which attacks are still being missed, and will the model still work next month?**
+
+This repository is built around those questions. The score is the easy part; the decision system around it is the work.
+
+## The scoreboard (both halves)
+
+On a held-out, time-based test fold of synthetic data — 1,216,948 transactions over 90 days, 8,000 cards, 1,500 merchants, 1.71% fraud:
+
+| | |
+|---|---|
+| Model | XGBoost, 32 causal features |
+| **Test PR-AUC** | **0.758** (95% CI 0.746–0.770) |
+| Test ROC-AUC | 0.905 |
+| Lift, top decile | 8.3× base rate |
+
+At a **1% review rate** (about 130 alerts a day): precision **0.980**, recall **0.582**, 1.02 alerts per catch.
+
+And the half that keeps it honest: **the data above is synthetic**, and one feature (`is_new_device_for_card`, mean |SHAP| 1.21, over five times the next) does a lot of the work — an attacker who reuses a known device degrades this model sharply. Recall by attack pattern ranges from 0.923 (card testing) to 0.000 for deliberately unpatterned fraud, which is a designed floor, not a defect to optimise against.
+
+## Real data: IEEE-CIS
+
+The same pipeline on Vesta's real IEEE-CIS transactions — 590,540 over six months, 3.50% fraud, 503 features — scores **test PR-AUC 0.546** (95% CI 0.528–0.564) against a 0.035 base rate, ROC-AUC 0.908. At a 1% review queue: precision 0.883, recall 0.253. With review capacity unconstrained, the cost-minimising threshold cuts expected fraud and review cost by **49.7%** against having no model, under the stated cost assumptions. The train → test gap is large (0.967 → 0.546), mostly memorisation — named, not hidden. Details: [Real data](#real-data-ieee-cis) in the full documentation below.
+
+## How the watch is kept
+
+`transactions → 32 causal behavioural features (velocity, novelty, entity z-scores) → XGBoost + Isolation Forest + K-Means segmentation → isotonic calibration → cost-based threshold → SHAP explanations → drift monitoring → FastAPI real-time scoring + batch queue`
+
+The rule that matters most: **no leakage**. Every feature uses only the past (`closed='left'` everywhere), enforced by a truncation-invariance test — deleting the future must not change a feature. The Spark feature path is parity-tested against pandas column by column (61 tests in total).
+
+## Try it
+
+```bash
+pip install -r requirements.txt
+python pipelines/run_training.py            # full run, writes reports/metrics.json
+pytest tests/ -v                            # leakage and correctness tests
+uvicorn src.serving.api:app --reload        # real-time scoring service
+```
+
+Smaller/faster, or the real dataset (manual Kaggle download, not committed):
+
+```bash
+python pipelines/run_training.py --cards 1500 --days 60
+python pipelines/run_training.py --source ieee --data-dir data
+```
+
+## Limitations, stated plainly
+
+- Synthetic data inflates the headline metrics; the IEEE-CIS numbers are the realistic ones.
+- Anomaly detection underperforms here (Isolation Forest PR-AUC 0.190 vs the classifier's 0.758 on synthetic; 0.055 vs a 0.035 base rate on IEEE-CIS) — it stays as a check for attack types missing from the labels, not as a detector.
+- The bootstrap CI resamples rows independently and is optimistic when fraud arrives in correlated episodes.
+- The online feature store is in-process, a stand-in for Redis or a real feature store, with its divergences documented.
+- No hyperparameter search; the decision threshold is what was optimised.
 
 ---
+*Hero image is an illustration created for this project, not a screenshot. Every number above is from this repo's documented results (`reports/metrics.json`, `reports/ieee/metrics.json`).*
 
 ## Headline results
 
@@ -60,68 +112,6 @@ slightly toward catching larger fraud, which is what a loss report cares about.
   0.758 on test. scikit-learn's histogram GBDT (`--backend sklearn`) has a smaller gap
   (0.036) at almost the same test score (0.755). `reports/metrics.json` records which backend
   produced every number.
-
-## Real data: IEEE-CIS
-
-The same pipeline on Vesta's IEEE-CIS transactions (Kaggle `ieee-fraud-detection`), with the
-503-feature set described [below](#ieee-cis-what-the-real-data-path-adds). Same rules: a
-time-based split, encodings fitted on the training months only, the threshold chosen on
-validation, and the test month touched once. Every number is from `reports/ieee/metrics.json`.
-
-| | |
-|---|---|
-| Transactions | 590,540 over six months (Dec 2017 – Jun 2018, as reconstructed) |
-| Fraud rate | 3.50% (20,663 cases) |
-| Split | train 438,125 · validation 75,560 · test 76,855 (the last four weeks) |
-| Features | 503: 32 behavioural + 471 raw and encoded IEEE-CIS columns |
-| Model | XGBoost |
-| **Test PR-AUC** | **0.546** (95% CI 0.528–0.564), against a 0.035 base rate |
-| Test ROC-AUC | 0.908 |
-| Lift, top decile / top 1% | 7.2× / 25.3× base rate |
-| Same pipeline, 9 mapped columns only | test PR-AUC ≈ 0.14 (XGBoost and sklearn alike) |
-| Pipeline runtime | ~5 minutes on a Windows PC |
-
-| Review rate | Precision | Recall | Alerts per catch |
-|---|---|---|---|
-| 0.5% | 0.922 | 0.132 | 1.08 |
-| **1.0%** | **0.883** | **0.253** | **1.13** |
-| 2.0% | 0.727 | 0.417 | 1.38 |
-| 5.0% | 0.410 | 0.587 | 2.44 |
-| 10.0% | 0.252 | 0.722 | 3.97 |
-
-The threshold picked on validation for a 1% queue held on the unseen test month: 1.02% of
-traffic alerted, precision 0.882, recall 0.257. With review capacity unconstrained, the
-cost-minimising threshold alerts on 4.5% of validation traffic and cuts expected fraud
-and review cost by **49.7%** against having no model, under the stated cost assumptions.
-
-What the real data says that the synthetic data could not:
-
-- **The train → test gap is large: 0.967 → 0.546 PR-AUC (0.42).** Validation sits at 0.606,
-  so most of the gap is memorisation of the training months, not drift. The tree settings
-  (depth 8, 600 rounds) were set once from the data's shape and never tuned; early stopping
-  and stronger regularisation on the validation fold are the obvious next step.
-- **At a 1% queue the model catches small fraud first.** Value-weighted recall is 0.157
-  against a count recall of 0.253. A loss-focused queue would rank by expected loss
-  (probability × amount), not by probability.
-- **New customers are where the fraud is.** 65% of test transactions come from customer keys
-  never seen in training, and they carry 4.4% fraud against 1.7% for known keys (2.6×,
-  q < 0.001). Behavioural history cannot help there; first-transaction features have to.
-- **The Isolation Forest is barely better than random here**: PR-AUC 0.055 against a 0.035
-  base rate. Label-free detection on anonymised columns is weak; it stays in the pipeline
-  as a check for attack types missing from the labels, not as a detector.
-- **Score drift is low but feature drift is not.** Score PSI from training to test is 0.056
-  (stable), while the merchant-side counters (on this dataset, the purchaser's email
-  domain) drift heavily (PSI up to 3.6), because their cumulative counts grow with time.
-  They are candidates for rate-normalising.
-- **SHAP spreads the weight**: the top features are C13, the customer-key and `card1`
-  frequencies, `D1_norm` and the merchant amount ratio, with no single feature dominating,
-  unlike the synthetic run.
-
-Not exercised on IEEE-CIS: the Spark feature path and the real-time API both cover the 32
-behavioural features only, and the API refuses a model trained on the wider set. Per-pattern
-recall is not available, because the dataset carries no attack labels.
-
----
 
 ## Quick start
 

@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Night Watch — a fraud-detection story</title>
+<style>body{margin:0;font-family:Georgia,serif;background:#04121f;color:#eaf6f8}section{min-height:92vh;display:grid;place-items:center;padding:6vh 8vw;text-align:center;opacity:.15;transform:translateY(50px);transition:1s}section.on{opacity:1;transform:none}h1{font-size:clamp(42px,8vw,92px)}h2{font-size:clamp(30px,5vw,56px)}p{font-size:clamp(18px,2.4vw,25px);line-height:1.6;max-width:860px;color:#ffe3b3}img{width:min(1100px,94vw);border-radius:24px;box-shadow:0 30px 90px #000}.big{font-size:clamp(44px,7vw,84px);color:#ffd166}button{background:#ffd166;border:0;border-radius:999px;padding:14px 26px;font-size:18px;cursor:pointer}input{width:min(700px,85vw)}small{color:#9fd4e0}</style>
+<section class="on"><div><h1>The Night Watch</h1><img src="assets/hero-illustration.png" alt="Illustrated detective cat watching a river of transactions in a noir city"><p><em>Illustration, not a screenshot.</em> Scroll — the river never stops flowing.</p></div></section>
+<section><div><h2>One fish does not belong</h2><img src="assets/scene.svg" alt="Animated detective cat, transaction river, and a flagged red fish"><p>Every transaction swims past. The job is not to stop the river — it is to spot the few fish worth a human's attention, and say why.</p></div></section>
+<section><div><h2>How big is the analyst's net?</h2><div class="big" id="rate">1.0%</div>
+<input id="slider" type="range" min="0" max="3" step="1" value="1" aria-label="Review rate">
+<p id="note"></p><small>Synthetic held-out test fold, from the README table. Drag to change how much traffic gets reviewed.</small></div></section>
+<section><div><h2>Then real water</h2><p>On real IEEE-CIS transactions (590,540 of them), the same pipeline scores PR-AUC 0.546 against a 0.035 base rate — and at a 1% review queue, precision 0.883, recall 0.253. Lower than synthetic, because real fraud is messier. Both numbers stay on the page.</p>
+<button onclick="scrollTo({top:0,behavior:'smooth'})">Back to the rooftop</button></div></section>
+<script>const io=new IntersectionObserver(e=>e.forEach(x=>x.target.classList.toggle('on',x.isIntersecting)),{threshold:.35});document.querySelectorAll('section').forEach(s=>io.observe(s));
+const rows=[['0.5%','Precision 1.000 · recall 0.297 · 1.00 alerts per catch. A tiny, near-perfect queue — most fraud swims on.'],
+['1.0%','Precision 0.980 · recall 0.582 · 1.02 alerts per catch — about 130 alerts a day. This is the operating point the README leads with.'],
+['2.0%','Precision 0.618 · recall 0.733 · 1.62 alerts per catch. More fraud caught, more innocent fish in the net.'],
+['5.0%','Precision 0.275 · recall 0.817 · 3.63 alerts per catch. Recall climbs; analyst time is the price.']];
+slider.oninput=()=>{rate.textContent=rows[slider.value][0];note.textContent=rows[slider.value][1]};slider.oninput()</script></html>
